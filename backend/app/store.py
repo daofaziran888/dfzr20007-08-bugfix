@@ -14,6 +14,9 @@ class Store:
         self._tables: dict[str, list[dict[str, Any]]] = {
             name: [dict(row) for row in rows] for name, rows in SEED_ROWS.items()
         }
+        # 附属台账不属于18个业务模块，只承载来源关联、转办回执、受理更正等
+        # 审计信息；这样不会影响业务模块清单和运营概览的统计口径。
+        self._aux_tables: dict[str, list[dict[str, Any]]] = {}
 
     def module_names(self) -> list[str]:
         return sorted(self._tables)
@@ -23,6 +26,16 @@ class Store:
 
     def find(self, module: str, entry_id: int) -> dict[str, Any] | None:
         for row in self.rows(module):
+            if int(row.get("id", 0)) == entry_id:
+                return row
+        return None
+
+    def aux_rows(self, table: str) -> list[dict[str, Any]]:
+        """返回附属台账（转办回执、受理更正、提交记录）的行。"""
+        return self._aux_tables.setdefault(table, [])
+
+    def aux_find(self, table: str, entry_id: int) -> dict[str, Any] | None:
+        for row in self.aux_rows(table):
             if int(row.get("id", 0)) == entry_id:
                 return row
         return None

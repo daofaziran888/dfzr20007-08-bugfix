@@ -8,23 +8,27 @@ from fastapi import APIRouter, HTTPException
 from app.business_engine import (
     auto_create_alert_event,
     auto_create_eco_restore_from_rectify,
-    auto_create_rectify_from_public_report,
     auto_create_rectify_order_from_discharge,
     auto_create_restore_check,
     check_discharge_exceedance,
     check_rectify_deadline,
     check_station_maintenance_overdue,
     check_water_quality_threshold,
+    correct_public_report,
     create_justice_case_from_patrol,
     create_pollution_source_from_patrol,
     create_sample_point_for_water_body,
     cross_module_dashboard,
     get_algae_trend_for_water_body,
     get_station_context_for_water_quality,
+    issue_rectify_order,
     link_restore_check_to_water_quality,
     link_sediment_to_eco_restore,
     modules_for_persona,
     persona_for_module,
+    public_report_detail,
+    rectify_order_detail,
+    transfer_public_report,
 )
 from app.store import store
 
@@ -306,23 +310,60 @@ def link_sediment_restore(sediment_id: int) -> dict[str, Any]:
 
 
 @router.post("/process-public-report/{report_id}")
-def process_public_report(report_id: int) -> dict[str, Any]:
-    """公众举报受理后自动发起督办整改。
+def process_public_report(report_id: int, operator: str | None = None) -> dict[str, Any]:
+    """公众举报受理后转办为督办草稿。
 
-    交叉模块：公众举报 → 督办整改
+    交叉模块：公众举报 → 督办整改。同一举报重复提交只复用同一张可下达的
+    督办单，并补回缺失的转办回执。
     """
-    report_entry = store.find("public_report", report_id)
-    if report_entry is None:
+    return transfer_public_report(report_id, operator=operator)
+
+
+@router.get("/public-report/{report_id}/detail")
+def public_report_source_detail(report_id: int) -> dict[str, Any]:
+    """公众举报详情：带出转办回执、实际受理草稿、改正和实际下达号。"""
+    detail = public_report_detail(report_id)
+    if detail is None:
         raise HTTPException(status_code=404, detail=f"举报记录{report_id}不存在")
+    return detail
 
-    result = {"report_id": report_id}
-    order = auto_create_rectify_from_public_report(report_entry)
-    if order:
-        result["rectify_order_created"] = order
-    else:
-        result["rectify_order_created"] = None
-        result["message"] = "举报尚未受理，无法发起督办"
 
+@router.post("/public-report/{report_id}/correct")
+def correct_public_report_source(
+    report_id: int,
+    responsible_unit: str,
+    operator: str | None = None,
+    note: str | None = None,
+    previous_unit: str | None = None,
+) -> dict[str, Any]:
+    """从原举报追加受理更正（如责任单位甲更正为乙）。"""
+    result = correct_public_report(
+        report_id,
+        responsible_unit=responsible_unit,
+        operator=operator,
+        note=note,
+        previous_unit=previous_unit,
+    )
+    if not result.get("ok"):
+        raise HTTPException(status_code=400, detail=result.get("message", "受理更正失败"))
+    return result
+
+
+@router.get("/rectify-order/{order_id}/detail")
+def rectify_order_source_detail(order_id: int) -> dict[str, Any]:
+    """督办工作台详情：带出举报来源、转办回执、负责人、改正和实际下达号。"""
+    detail = rectify_order_detail(order_id)
+    if detail is None:
+        raise HTTPException(status_code=404, detail=f"督办单{order_id}不存在")
+    return detail
+
+
+@router.post("/rectify-order/{order_id}/issue")
+def issue_rectify_order_api(order_id: int, operator: str | None = None) -> dict[str, Any]:
+    """正式下达督办单，下达前核对举报来源与转办回执。"""
+    result = issue_rectify_order(order_id, operator=operator)
+    if not result.get("ok"):
+        raise HTTPException(status_code=400, detail=result.get("message", "下达失败"))
     return result
 
 

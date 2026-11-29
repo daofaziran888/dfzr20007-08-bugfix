@@ -5,6 +5,7 @@
 """
 from __future__ import annotations
 
+import threading
 from datetime import datetime, timedelta
 from typing import Any
 
@@ -12,6 +13,31 @@ from typing import Any
 def _store():
     from app.store import store as _s
     return _s
+
+
+# 同一举报的转办必须串行：两位经办人同时重试时，检查“是否已有草稿”和建草稿
+# 之间不能插入另一次提交，否则会各建一张草稿。
+_TRANSFER_LOCK = threading.RLock()
+
+# 举报/督办之间允许继续推进的状态。
+_OPEN_ORDER_STATUSES = ("草稿", "待确认")
+
+
+def _now_text() -> str:
+    return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _next_id(module: str) -> int:
+    rows = _store().rows(module)
+    return max((int(row.get("id", 0)) for row in rows), default=0) + 1
+
+
+def _same_id(left: Any, right: Any) -> bool:
+    """种子数据和接口入参的 id 可能是 int/str，统一后比较。"""
+    try:
+        return int(left) == int(right)
+    except (TypeError, ValueError):
+        return left == right
 
 
 # ============================================================
@@ -544,39 +570,898 @@ def link_sediment_to_eco_restore(
 # 公众举报 → 督办整改
 # ============================================================
 
-def auto_create_rectify_from_public_report(
-    public_report_entry: dict[str, Any],
-) -> dict[str, Any] | None:
-    """公众举报受理后自动发起督办整改。
+# 附属台账：不属于18个业务模块，但承载“举报—督办”的来源关联和审计轨迹。
+RECEIPT_TABLE = "rectify_transfer_receipts"
+ACCEPTANCE_TABLE = "rectify_acceptances"
+CORRECTION_TABLE = "public_report_corrections"
 
-    交叉模块流程：公众举报 → 督办整改
-    """
-    if public_report_entry.get("status") != "已确认":
+
+def _report_no(report: dict[str, Any]) -> str:
+    no = str(report.get("登记编号") or "").strip()
+    if not no and report.get("id") is not None:
+        # 通过统一登记接口新建的举报可能还没写登记编号，用稳定编号兜底，
+        # 保证来源关联、回执和详情展示都能对得上号。
+        no = f"PUBL-{int(report.get('id')):04d}"
+        report["登记编号"] = no
+    return no
+
+
+def _row_no(order: dict[str, Any]) -> str:
+    no = str(order.get("登记编号") or "").strip()
+    if not no and order.get("id") is not None:
+        no = f"RECT-{int(order.get('id')):04d}"
+        order["登记编号"] = no
+    return no
+
+
+def _find_report_by_no(no: str) -> dict[str, Any] | None:
+    if not no:
         return None
+    for report in _store().rows("public_report"):
+        if _report_no(report) == no:
+            return report
+    return None
 
-    rows = _store().rows("rectify_order")
-    order_id = max((int(r.get("id", 0)) for r in rows), default=0) + 1
 
-    report_content = public_report_entry.get("举报内容", "")
-    conclusion = public_report_entry.get("处理结论", "")
+def _receipt_rows() -> list[dict[str, Any]]:
+    return _store().aux_rows(RECEIPT_TABLE)
 
+
+def _acceptance_rows() -> list[dict[str, Any]]:
+    return _store().aux_rows(ACCEPTANCE_TABLE)
+
+
+def _correction_rows() -> list[dict[str, Any]]:
+    return _store().aux_rows(CORRECTION_TABLE)
+
+
+def _receipt_for_order(order: dict[str, Any]) -> dict[str, Any] | None:
+    receipt_id = order.get("_transfer_receipt_id")
+    if receipt_id is not None:
+        for receipt in _receipt_rows():
+            if _same_id(receipt.get("id"), receipt_id):
+                return receipt
+    receipt_no = order.get("转办回执号")
+    for receipt in _receipt_rows():
+        if _same_id(receipt.get("_rectify_order_id"), order.get("id")) or (
+            receipt_no and receipt.get("回执号") == receipt_no
+        ):
+            return receipt
+    return None
+
+
+def _receipt_for_report(report_id: Any) -> dict[str, Any] | None:
+    for receipt in reversed(_receipt_rows()):
+        if _same_id(receipt.get("_report_id"), report_id):
+            return receipt
+    return None
+
+
+def _acceptance_for_report(report_id: Any) -> dict[str, Any] | None:
+    for acceptance in reversed(_acceptance_rows()):
+        if _same_id(acceptance.get("_report_id"), report_id):
+            return acceptance
+    return None
+
+
+def _acceptance_for_order(order: dict[str, Any]) -> dict[str, Any] | None:
+    for acceptance in reversed(_acceptance_rows()):
+        if _same_id(acceptance.get("_rectify_order_id"), order.get("id")):
+            return acceptance
+    return None
+
+
+def _corrections_for_order(order: dict[str, Any], report_id: Any = None) -> list[dict[str, Any]]:
+    corrections = []
+    for correction in _correction_rows():
+        if _same_id(correction.get("_rectify_order_id"), order.get("id")):
+            corrections.append(correction)
+        elif report_id is not None and _same_id(correction.get("_report_id"), report_id):
+            corrections.append(correction)
+    return corrections
+
+
+def _order_declares_report(order: dict[str, Any], report: dict[str, Any]) -> bool:
+    """判断督办单是否来自某条举报。
+
+    兼容历史数据：旧草稿可能只在备注里写了举报登记编号，没有内部关联字段。
+    """
+    if order.get("_source_report_id") is not None and _same_id(
+        order.get("_source_report_id"), report.get("id")
+    ):
+        return True
+    report_no = _report_no(report)
+    if report_no and report_no in {
+        str(order.get("举报来源") or ""),
+        str(order.get("_source_report_no") or ""),
+        str(order.get("转办来源") or ""),
+    }:
+        return True
+    remark = str(order.get("备注说明") or "")
+    if report_no and report_no in remark:
+        return True
+    if f"公众举报{report.get('id')}受理" in remark:
+        return True
+    receipt = _receipt_for_order(order)
+    if receipt is not None and _same_id(receipt.get("_report_id"), report.get("id")):
+        return True
+    return False
+
+
+def _link_order_to_report(order: dict[str, Any], report: dict[str, Any]) -> None:
+    order["_source_report_id"] = report.get("id")
+    order["_source_report_no"] = _report_no(report)
+    order["举报来源"] = _report_no(report)
+    order["来源类型"] = "公众举报"
+    if not order.get("污染问题") and report.get("举报内容"):
+        order["污染问题"] = f"公众举报:{str(report.get('举报内容'))[:30]}"
+    if not order.get("负责人") and report.get("负责人"):
+        order["负责人"] = report.get("负责人")
+
+
+def _new_receipt(
+    order: dict[str, Any],
+    report: dict[str, Any],
+    operator: str | None,
+    *,
+    submission: bool = True,
+) -> dict[str, Any]:
+    receipt_id = max((int(row.get("id", 0)) for row in _receipt_rows()), default=0) + 1
+    submitter = (operator or report.get("负责人") or order.get("负责人") or "未署名经办人")
+    receipt = {
+        "id": receipt_id,
+        "回执号": f"XFER-{receipt_id:04d}",
+        "登记编号": f"XFER-{receipt_id:04d}",
+        "_report_id": report.get("id"),
+        "举报记录id": report.get("id"),
+        "举报登记编号": _report_no(report),
+        "_rectify_order_id": order.get("id"),
+        "督办单id": order.get("id"),
+        "督办登记编号": _row_no(order),
+        "提交人": submitter,
+        "提交人列表": [submitter] if submission else [],
+        "提交次数": 1 if submission else 0,
+        "提交时间": _now_text(),
+        "最近提交时间": _now_text() if submission else None,
+        "回执状态": "已回执",
+        "接收状态": "已接收",
+        "补齐转办结果负责人": submitter,
+    }
+    _receipt_rows().append(receipt)
+    order["_transfer_receipt_id"] = receipt_id
+    order["转办回执号"] = receipt["回执号"]
+    order["转办状态"] = "已回执"
+    return receipt
+
+
+def _ensure_receipt(
+    order: dict[str, Any],
+    report: dict[str, Any],
+    operator: str | None,
+    *,
+    record_submission: bool,
+) -> dict[str, Any]:
+    receipt = _receipt_for_order(order)
+    if receipt is None:
+        return _new_receipt(
+            order, report, operator, submission=record_submission)
+    if record_submission:
+        submitter = (operator or report.get("负责人") or order.get("负责人") or "未署名经办人")
+        submitters = receipt.setdefault("提交人列表", [])
+        submitters.append(submitter)
+        receipt["提交人"] = submitter
+        receipt["提交次数"] = int(receipt.get("提交次数", 0)) + 1
+        receipt["最近提交时间"] = _now_text()
+        receipt["补齐转办结果负责人"] = submitter
+    return receipt
+
+
+def _ensure_acceptance(
+    order: dict[str, Any],
+    report: dict[str, Any],
+) -> dict[str, Any]:
+    acceptance = _acceptance_for_report(report.get("id"))
+    if acceptance is not None:
+        return acceptance
+    acceptance_id = max((int(row.get("id", 0)) for row in _acceptance_rows()), default=0) + 1
+    acceptance = {
+        "id": acceptance_id,
+        "受理号": f"SL-{acceptance_id:04d}",
+        "_report_id": report.get("id"),
+        "举报登记编号": _report_no(report),
+        "_rectify_order_id": order.get("id"),
+        "督办登记编号": _row_no(order),
+        "受理状态": "已受理草稿",
+        "受理时间": _now_text(),
+    }
+    _acceptance_rows().append(acceptance)
+    order["_acceptance_id"] = acceptance_id
+    order["受理号"] = acceptance["受理号"]
+    return acceptance
+
+
+def _touch_report_link(
+    report: dict[str, Any],
+    order: dict[str, Any],
+    receipt: dict[str, Any],
+) -> None:
+    report["_rectify_order_id"] = order.get("id")
+    report["转办督办号"] = _row_no(order)
+    if receipt.get("回执号"):
+        report["转办回执号"] = receipt.get("回执号")
+    report["转办状态"] = "已下达" if order.get("status") == "已确认" else (
+        "已回执" if receipt.get("回执号") else "待回执")
+    report["转办时间"] = (
+        receipt.get("最近提交时间") or receipt.get("提交时间"))
+
+
+def ensure_source_links() -> None:
+    """补齐历史举报与督办草稿之间的来源关联。
+
+    旧数据可能只在督办单备注里提到举报登记编号，导致举报详情和督办工作台
+    都找不到对方。这里按登记编号/备注做一次幂等回填，并补建转办回执与受理记录。
+    已经带来源关联但还没有回执的单据视为“转办提交中”，只标记待回执，不伪造回执。
+    """
+    with _TRANSFER_LOCK:
+        _ensure_source_links_locked()
+
+
+def _ensure_source_links_locked() -> None:
+    orders = _store().rows("rectify_order")
+    for order in orders:
+        declared = (
+            order.get("_source_report_id") is not None
+            or bool(str(order.get("举报来源") or "").strip())
+        )
+        if order.get("_source_report_id") is not None:
+            report = _store().find("public_report", order.get("_source_report_id"))
+            if report is None:
+                report = _find_report_by_no(str(order.get("举报来源") or ""))
+        else:
+            report = None
+            for candidate in _store().rows("public_report"):
+                if _order_declares_report(order, candidate):
+                    report = candidate
+                    break
+        if report is None:
+            continue
+        _link_order_to_report(order, report)
+
+        receipt = _receipt_for_order(order)
+        if receipt is None and not declared:
+            # 历史草稿没有真实提交动作，只补建回执关联，不虚构提交次数。
+            receipt = _new_receipt(
+                order, report, report.get("负责人"), submission=False)
+        if receipt is None:
+            # 已经提交、只是回执尚未返回：保持待回执状态，正式下达会被拦下。
+            order["转办状态"] = "待回执"
+            if order.get("status") == "草稿":
+                order["pending"] = True
+            confirmation = _acceptance_for_report(report.get("id"))
+            if confirmation is not None:
+                _touch_report_link(report, order, {})
+            continue
+
+        acceptance = _acceptance_for_report(report.get("id"))
+        if acceptance is None:
+            acceptance = _ensure_acceptance(order, report)
+        if order.get("status") == "已确认":
+            order["实际下达号"] = order.get("实际下达号") or _row_no(order)
+            receipt["接收状态"] = "已下达"
+            receipt["下达号"] = order["实际下达号"]
+            if acceptance.get("受理状态") != "已下达":
+                acceptance["受理状态"] = "已下达"
+                acceptance["下达号"] = order["实际下达号"]
+        _touch_report_link(report, order, receipt)
+
+    _consolidate_duplicate_orders()
+
+
+def _consolidate_duplicate_orders() -> None:
+    """同一举报的历史重复草稿只保留一张仍可继续的单据。
+
+    早先两次转办会各建一张草稿（甚至各带一份回执）。这里保留最早的一张
+    （已下达的优先），其余没有整改进展的重复草稿合并掉：提交人、次数并入
+    同一份转办回执，回执重新指向保留单据，备注里留下合并痕迹。
+    """
+    orders = _store().rows("rectify_order")
+    for report in _store().rows("public_report"):
+        linked = [
+            order for order in orders
+            if _order_declares_report(order, report)
+        ]
+        issued = [o for o in linked if o.get("status") == "已确认"]
+        open_linked = [o for o in linked if o.get("status") in _OPEN_ORDER_STATUSES]
+        if issued:
+            # 同一举报已经签发，其他还挂在待下达列表里的草稿是历史重复项。
+            canonical = issued[0]
+            spare = [o for o in open_linked if o is not canonical]
+        else:
+            if len(open_linked) < 2:
+                continue
+            canonical = _select_actionable_order(report)
+            spare = [o for o in open_linked if o is not canonical]
+        if canonical is None or not spare:
+            continue
+        canonical_receipt = _receipt_for_order(canonical)
+        duplicate_ids = []
+        for order in spare:
+            if _has_progress(order):
+                continue
+            duplicate_receipt = _receipt_for_order(order)
+            if duplicate_receipt is not None:
+                if canonical_receipt is None:
+                    duplicate_receipt["_rectify_order_id"] = canonical.get("id")
+                    duplicate_receipt["督办单id"] = canonical.get("id")
+                    duplicate_receipt["督办登记编号"] = _row_no(canonical)
+                    canonical["_transfer_receipt_id"] = duplicate_receipt["id"]
+                    canonical["转办回执号"] = duplicate_receipt["回执号"]
+                    canonical["转办状态"] = duplicate_receipt.get("接收状态", "已回执")
+                    canonical_receipt = duplicate_receipt
+                else:
+                    submitters = canonical_receipt.setdefault("提交人列表", [])
+                    submitters.extend(duplicate_receipt.get("提交人列表") or [])
+                    canonical_receipt["提交次数"] = (
+                        int(canonical_receipt.get("提交次数", 0))
+                        + int(duplicate_receipt.get("提交次数", 0))
+                    )
+                    latest = duplicate_receipt.get("最近提交时间")
+                    if latest:
+                        canonical_receipt["最近提交时间"] = latest
+                        canonical_receipt["补齐转办结果负责人"] = duplicate_receipt.get(
+                            "补齐转办结果负责人",
+                            canonical_receipt.get("补齐转办结果负责人"),
+                        )
+                    _receipt_rows().remove(duplicate_receipt)
+            duplicate_ids.append(int(order.get("id", 0)))
+            orders.remove(order)
+        if duplicate_ids:
+            canonical.setdefault("_merged_duplicate_ids", []).extend(duplicate_ids)
+            note = f"合并重复督办草稿：{', '.join(f'id={i}' for i in duplicate_ids)}"
+            canonical["备注说明"] = (
+                f"{canonical.get('备注说明', '')}；{note}" if canonical.get("备注说明") else note
+            )
+            # 被下达单吸收的草稿不再占用待下达列表。
+            canonical["pending"] = canonical.get("status") == "草稿"
+        if canonical_receipt is not None:
+            acceptance = _acceptance_for_report(report.get("id"))
+            if acceptance is not None:
+                acceptance["_rectify_order_id"] = canonical.get("id")
+                acceptance["督办登记编号"] = _row_no(canonical)
+            _touch_report_link(report, canonical, canonical_receipt)
+
+
+def _has_progress(order: dict[str, Any]) -> bool:
+    order_no = str(order.get("登记编号") or "")
+    if not order_no:
+        return False
+    return any(
+        str(row.get("对应督办") or "") == order_no
+        for row in _store().rows("rectify_prog")
+    )
+
+
+def _find_merged_into(order_id: int) -> dict[str, Any] | None:
+    """被合并掉的旧草稿 → 现在应当继续办理的那张督办单。"""
+    for order in _store().rows("rectify_order"):
+        merged = order.get("_merged_duplicate_ids") or []
+        if any(_same_id(row_id, order_id) for row_id in merged):
+            return order
+    return None
+
+
+def _select_actionable_order(report: dict[str, Any]) -> dict[str, Any] | None:
+    """同一条举报只返回一张仍可继续办理的督办单。
+
+    已撤回的历史单不再占用名额；已下达的单要优先返回，避免重试时新开草稿。
+    """
+    candidates = [
+        order for order in _store().rows("rectify_order")
+        if _order_declares_report(order, report) and order.get("status") != "已撤回"
+    ]
+    if not candidates:
+        return None
+    issued = [order for order in candidates if order.get("status") == "已确认"]
+    pool = issued or candidates
+    return sorted(pool, key=lambda order: int(order.get("id", 0)))[0]
+
+
+def _new_rectify_order_for_report(report: dict[str, Any]) -> dict[str, Any]:
+    order_id = _next_id("rectify_order")
+    report_content = str(report.get("举报内容") or "")
+    responsible = str(report.get("责任单位") or "").strip()
+    if not responsible:
+        conclusion = str(report.get("处理结论") or "").strip()
+        responsible = conclusion[:20] if conclusion else "待确认"
     order = {
         "id": order_id,
         "status": "草稿",
         "pending": True,
         "abnormal": True,
         "污染问题": f"公众举报:{report_content[:30]}",
-        "责任单位": conclusion[:20] if conclusion else "待确认",
+        "责任单位": responsible,
         "整改期限": (datetime.now() + timedelta(days=7)).strftime("%Y-%m-%d"),
         "执法依据": "《环境保护法》",
         "登记编号": f"RECT-{order_id:04d}",
-        "负责人": public_report_entry.get("负责人", ""),
+        "负责人": report.get("负责人", ""),
         "生效版本": "v1",
-        "备注说明": f"由公众举报{public_report_entry.get('id')}受理后发起",
-        "_source_report_id": public_report_entry.get("id"),
+        "备注说明": f"由公众举报{report.get('id')}受理后发起",
+        "_source_report_id": report.get("id"),
+        "_source_report_no": _report_no(report),
+        "举报来源": _report_no(report),
+        "来源类型": "公众举报",
+        "转办状态": "已回执",
+        "补正已收到": False,
     }
-    rows.append(order)
+    # 与 transfer_public_report 保持同一把提交锁：draft 计入“可下达”前
+    # 回执必须已经落库，重试不会落在“有草稿、无回执”的空档。
+    _store().rows("rectify_order").append(order)
     return order
+
+
+def transfer_public_report(
+    report_id: int,
+    *,
+    operator: str | None = None,
+    report_entry: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """把一条已受理举报转办为督办草稿。
+
+    这是幂等操作：同一举报无论由一个还是两个经办人重复提交，都只会得到
+    同一张可下达的督办单；重复提交会复用原草稿并补回缺失的回执。
+    """
+    with _TRANSFER_LOCK:
+        ensure_source_links()
+        report = report_entry
+        if report is None or not _same_id(report.get("id"), report_id):
+            report = _store().find("public_report", report_id)
+        if report is None:
+            return {
+                "ok": False,
+                "report_id": report_id,
+                "created": False,
+                "reused": False,
+                "rectify_order_created": None,
+                "rectify_order": None,
+                "transfer_receipt": None,
+                "message": f"举报记录{report_id}不存在或已归档",
+            }
+        if report.get("status") != "已确认":
+            # 未受理举报不得产生督办草稿，也不会误用同正文举报的来源关联。
+            return {
+                "ok": False,
+                "report_id": report.get("id"),
+                "created": False,
+                "reused": False,
+                "rectify_order_created": None,
+                "rectify_order": None,
+                "transfer_receipt": None,
+                "message": "举报尚未受理，无法发起督办",
+            }
+
+        order = _select_actionable_order(report)
+        created = False
+        if order is None:
+            order = _new_rectify_order_for_report(report)
+            created = True
+        else:
+            _link_order_to_report(order, report)
+        if order.get("status") != "已确认" and not str(order.get("责任单位") or "").strip():
+            # 只有未下达草稿可以随举报补齐责任单位；已下达文书保持原文。
+            order["责任单位"] = str(report.get("责任单位") or "待确认")
+
+        receipt = _ensure_receipt(
+            order, report, operator, record_submission=True)
+        acceptance = _ensure_acceptance(order, report)
+        if not created:
+            acceptance.setdefault("_rectify_order_id", order.get("id"))
+        _touch_report_link(report, order, receipt)
+
+        if order.get("status") == "已确认":
+            message = (
+                f"举报{_report_no(report)}已转办为督办单{_row_no(order)}并已下达，"
+                f"保留原单（实际下达号{order.get('实际下达号') or _row_no(order)}）"
+            )
+        elif created:
+            message = f"举报{_report_no(report)}已转办为督办草稿{_row_no(order)}"
+        else:
+            message = (
+                f"举报{_report_no(report)}已有督办草稿{_row_no(order)}，"
+                f"本次复用原单，回执号{receipt.get('回执号')}"
+            )
+        return {
+            "ok": True,
+            "report_id": report.get("id"),
+            "created": created,
+            "reused": not created,
+            "rectify_order_created": order,
+            "rectify_order": order,
+            "transfer_receipt": receipt,
+            "回执": receipt,
+            "acceptance": acceptance,
+            "message": message,
+        }
+
+
+def auto_create_rectify_from_public_report(
+    public_report_entry: dict[str, Any],
+) -> dict[str, Any] | None:
+    """公众举报受理后自动发起督办整改（兼容旧调用）。
+
+    交叉模块流程：公众举报 → 督办整改
+    """
+    result = transfer_public_report(
+        public_report_entry.get("id"),
+        report_entry=public_report_entry,
+    )
+    return result.get("rectify_order_created") if result.get("ok") else None
+
+
+def correct_public_report(
+    report_id: int,
+    *,
+    responsible_unit: str | None = None,
+    operator: str | None = None,
+    note: str | None = None,
+    previous_unit: str | None = None,
+) -> dict[str, Any]:
+    """从原举报追加一条受理更正。
+
+    未下达的草稿直接改为更正后的责任单位；已经下达的文书只追加更正记录，
+    污染问题、经手人、责任单位和原状态都保持原样。
+    """
+    if not str(responsible_unit or "").strip():
+        return {"ok": False, "message": "缺少更正后的责任单位"}
+    with _TRANSFER_LOCK:
+        ensure_source_links()
+        report = _store().find("public_report", report_id)
+        if report is None:
+            return {"ok": False, "message": f"举报记录{report_id}不存在或已归档"}
+        if report.get("status") == "已撤回":
+            return {"ok": False, "message": "举报已撤回，不能追加受理更正"}
+
+        order = _select_actionable_order(report)
+        earlier = (
+            previous_unit
+            if previous_unit is not None
+            else (order.get("责任单位") if order else report.get("责任单位"))
+        )
+        previous = str(earlier or "").strip()
+        if not previous:
+            previous = str(report.get("处理结论") or "待确认")[:20]
+
+        new_unit = str(responsible_unit).strip()
+        if order is None and previous == new_unit:
+            return {
+                "ok": True,
+                "duplicate": True,
+                "message": "举报责任单位无需更正",
+                "rectify_order": None,
+                "corrections": [],
+            }
+
+        correction_id = max(
+            (int(row.get("id", 0)) for row in _correction_rows()), default=0) + 1
+        issued = order is not None and order.get("status") == "已确认"
+        correction = {
+            "id": correction_id,
+            "更正号": f"CORR-{correction_id:04d}",
+            "_report_id": report.get("id"),
+            "举报登记编号": _report_no(report),
+            "_rectify_order_id": order.get("id") if order else None,
+            "督办登记编号": _row_no(order) if order else "",
+            "更正前责任单位": previous,
+            "更正后责任单位": new_unit,
+            "更正说明": note or "",
+            "提交人": operator or report.get("负责人") or "未署名经办人",
+            "提交时间": _now_text(),
+            "接收状态": "已收到",
+            "补正已收到": True,
+            "追加至已下达文书": issued,
+            "改写范围": "已下达文书仅追加，原文未改写" if issued else "未下达草稿随更正更新",
+        }
+
+        report.setdefault("原责任单位", previous)
+        report["责任单位"] = new_unit
+        report["补正已收到"] = True
+        report["最近补正号"] = correction["更正号"]
+
+        if order is not None:
+            if not issued:
+                order["责任单位"] = new_unit
+            # 已下达的单只追加受理更正，污染问题/经手人/原状态/原责任单位都不改。
+            order.setdefault("受理更正", []).append({
+                "更正号": correction["更正号"],
+                "更正前责任单位": previous,
+                "更正后责任单位": new_unit,
+                "提交人": correction["提交人"],
+                "提交时间": correction["提交时间"],
+                "说明": "已下达文书仅追加受理更正，原文未改写"
+                        if issued else "未下达草稿已按更正更新责任单位",
+            })
+            order["补正已收到"] = True
+            order["最近补正号"] = correction["更正号"]
+            receipt = _receipt_for_order(order)
+            if receipt is not None:
+                receipt["补正已收到"] = True
+                receipt["最近补正号"] = correction["更正号"]
+            acceptance = _acceptance_for_report(report.get("id"))
+            if acceptance is not None:
+                acceptance["补正已收到"] = True
+                acceptance["最近补正号"] = correction["更正号"]
+        _correction_rows().append(correction)
+        return {
+            "ok": True,
+            "duplicate": False,
+            "correction": correction,
+            "更正确认": correction,
+            "rectify_order": order,
+            "report": report,
+            "message": (
+                f"举报{_report_no(report)}责任单位已由{previous}更正为{new_unit}"
+                + ("，已下达文书仅追加更正，原文未改写" if issued else "，未下达草稿已同步更新")
+            ),
+        }
+
+
+def _issued_number(order: dict[str, Any]) -> str | None:
+    if order.get("status") != "已确认":
+        return order.get("实际下达号")
+    return str(order.get("实际下达号") or _row_no(order))
+
+
+def _old_draft_until(order: dict[str, Any]) -> str | None:
+    if order.get("status") == "已确认":
+        return None
+    deadline = str(order.get("整改期限") or "").strip()
+    return f"{deadline} 23:59:59" if deadline else "长期（未设整改期限）"
+
+
+def public_report_detail(report_id: int) -> dict[str, Any] | None:
+    ensure_source_links()
+    report = _store().find("public_report", report_id)
+    if report is None:
+        return None
+    detail = dict(report)
+    receipt = _receipt_for_report(report.get("id"))
+    acceptance = _acceptance_for_report(report.get("id"))
+    order = None
+    if acceptance is not None:
+        order = _store().find("rectify_order", acceptance.get("_rectify_order_id"))
+    if order is None:
+        order = _select_actionable_order(report)
+    corrections = [
+        dict(row) for row in _correction_rows()
+        if _same_id(row.get("_report_id"), report.get("id"))
+    ]
+    detail.update({
+        "转办回执": receipt,
+        "transfer_receipt": receipt,
+        "督办单": order,
+        "rectify_order": order,
+        "实际受理草稿": acceptance,
+        "acceptance": acceptance,
+        "已经收到的改正": corrections,
+        "已收到改正": corrections,
+        "补正已收到": bool(corrections) or bool(report.get("补正已收到")),
+        "负责补齐转办结果的人": (receipt or {}).get("补齐转办结果负责人")
+        or (order or {}).get("负责人")
+        or report.get("负责人"),
+        "实际下达号": _issued_number(order) if order else None,
+    })
+    return detail
+
+
+def rectify_order_detail(order_id: int) -> dict[str, Any] | None:
+    ensure_source_links()
+    order = _store().find("rectify_order", order_id)
+    if order is None:
+        # 旧草稿已被合并：指向仍然可办理的那张单，并说明合并去向。
+        merged_into = _find_merged_into(order_id)
+        if merged_into is None:
+            return None
+        order = merged_into
+        order_id = merged_into.get("id")
+    detail = dict(order)
+    report = None
+    if order.get("_source_report_id") is not None:
+        report = _store().find("public_report", order.get("_source_report_id"))
+    if report is None and order.get("举报来源"):
+        report = _find_report_by_no(str(order.get("举报来源")))
+    receipt = _receipt_for_order(order)
+    if report is None and receipt is not None:
+        report = _store().find("public_report", receipt.get("_report_id"))
+    acceptance = _acceptance_for_order(order)
+    if acceptance is None and report is not None:
+        acceptance = _acceptance_for_report(report.get("id"))
+    corrections = _corrections_for_order(order, report.get("id") if report else None)
+    for correction in corrections:
+        if not correction.get("督办登记编号") and order.get("登记编号"):
+            correction["督办登记编号"] = order.get("登记编号")
+
+    blocking_reasons: list[str] = []
+    if order.get("status") == "已确认":
+        blocking_reasons.append("督办单已下达，旧草稿不可继续")
+    elif order.get("status") == "已撤回":
+        blocking_reasons.append("督办单已撤回")
+    if report is not None and report.get("status") != "已确认":
+        blocking_reasons.append("公众举报尚未受理")
+    if order.get("举报来源") or order.get("_source_report_id") is not None or receipt is not None:
+        if receipt is None:
+            blocking_reasons.append("督办转办回执尚未返回")
+        elif receipt.get("回执状态") != "已回执":
+            blocking_reasons.append("督办转办回执尚未返回")
+        if acceptance is None:
+            blocking_reasons.append("未找到实际受理的督办草稿")
+        elif not _same_id(acceptance.get("_rectify_order_id"), order.get("id")):
+            blocking_reasons.append("实际受理的督办草稿与当前单据不一致")
+
+    detail.update({
+        "举报来源": _report_no(report) if report else order.get("举报来源", ""),
+        "source": {
+            "report_id": report.get("id") if report else None,
+            "report_no": _report_no(report) if report else "",
+            "status": report.get("status") if report else None,
+        } if report else None,
+        "公众举报": report,
+        "转办回执": receipt,
+        "transfer_receipt": receipt,
+        "实际受理草稿": acceptance,
+        "acceptance": acceptance,
+        "负责补齐转办结果的人": (receipt or {}).get("补齐转办结果负责人")
+        or order.get("负责人", ""),
+        "补齐转办结果负责人": (receipt or {}).get("补齐转办结果负责人")
+        or order.get("负责人", ""),
+        "已经收到的改正": corrections,
+        "已收到改正": corrections,
+        "补正已收到": bool(corrections) or bool(order.get("补正已收到")),
+        "实际下达号": _issued_number(order),
+        "旧草稿可继续至": _old_draft_until(order),
+        "旧草稿可继续": order.get("status") in _OPEN_ORDER_STATUSES,
+        "可下达": not blocking_reasons,
+        "不可下达原因": blocking_reasons,
+    })
+    return detail
+
+
+def issue_rectify_order(
+    order_id: int,
+    *,
+    operator: str | None = None,
+) -> dict[str, Any]:
+    """正式下达督办单：核对举报来源、转办回执和实际受理的草稿。"""
+    with _TRANSFER_LOCK:
+        ensure_source_links()
+        order = _store().find("rectify_order", order_id)
+        if order is None:
+            # 被合并的旧草稿：把下达请求转到仍然有效的那一张单上。
+            merged_into = _find_merged_into(order_id)
+            if merged_into is not None:
+                result = issue_rectify_order(merged_into.get("id"), operator=operator)
+                result["merged_from_order_id"] = order_id
+                result["message"] = (
+                    f"旧草稿{order_id}已合并至督办单{merged_into.get('登记编号')}；"
+                    + str(result.get("message", ""))
+                )
+                return result
+            return {
+                "ok": False,
+                "order": None,
+                "message": f"督办单{order_id}不存在或已归档",
+            }
+        order_no = _row_no(order)
+        if order.get("status") == "已确认":
+            return {
+                "ok": False,
+                "order": order,
+                "message": (
+                    f"督办单{order_no}已下达（实际下达号{_issued_number(order)}），"
+                    "本次未重复下达"
+                ),
+            }
+        if order.get("status") == "已撤回":
+            return {
+                "ok": False,
+                "order": order,
+                "message": f"督办单{order_no}已撤回，不能下达",
+            }
+
+        receipt = _receipt_for_order(order)
+        report = None
+        if order.get("_source_report_id") is not None:
+            report = _store().find("public_report", order.get("_source_report_id"))
+        if report is None and order.get("举报来源"):
+            report = _find_report_by_no(str(order.get("举报来源")))
+        if report is None and receipt is not None:
+            report = _store().find("public_report", receipt.get("_report_id"))
+        declared_source = bool(
+            order.get("_source_report_id") is not None
+            or order.get("举报来源")
+            or receipt is not None
+        )
+        if declared_source:
+            if report is None:
+                return {
+                    "ok": False,
+                    "order": order,
+                    "message": f"督办单{order_no}无法核对公众举报来源，暂不能下达",
+                }
+            if report.get("status") != "已确认":
+                return {
+                    "ok": False,
+                    "order": order,
+                    "message": (
+                        f"公众举报{_report_no(report)}尚未受理，"
+                        f"督办单{order_no}不能下达"
+                    ),
+                }
+            if receipt is None or receipt.get("回执状态") != "已回执":
+                return {
+                    "ok": False,
+                    "order": order,
+                    "message": (
+                        f"督办单{order_no}的转办回执尚未返回，"
+                        "请从原举报重试转办后再下达"
+                    ),
+                }
+            if not _same_id(receipt.get("_rectify_order_id"), order.get("id")):
+                return {
+                    "ok": False,
+                    "order": order,
+                    "message": (
+                        f"督办单{order_no}与转办回执{receipt.get('回执号')}记录的"
+                        "实际受理草稿不一致，不能下达"
+                    ),
+                }
+            acceptance = _acceptance_for_report(report.get("id"))
+            if acceptance is None:
+                return {
+                    "ok": False,
+                    "order": order,
+                    "message": (
+                        f"督办单{order_no}缺少实际受理记录，"
+                        "请从原举报重新转办后再下达"
+                    ),
+                }
+            if not _same_id(acceptance.get("_rectify_order_id"), order.get("id")):
+                return {
+                    "ok": False,
+                    "order": order,
+                    "message": (
+                        f"督办单{order_no}不是举报{_report_no(report)}实际受理的草稿，"
+                        "不能下达"
+                    ),
+                }
+
+        issued_number = str(order.get("实际下达号") or order_no)
+        issued_at = _now_text()
+        order["status"] = "已确认"
+        order["pending"] = False
+        order["实际下达号"] = issued_number
+        order["下达时间"] = issued_at
+        order["下达人"] = operator or order.get("负责人", "")
+        order["下达状态"] = "已下达"
+        if receipt is not None:
+            receipt["接收状态"] = "已下达"
+            receipt["下达号"] = issued_number
+            receipt["下达时间"] = issued_at
+        acceptance = _acceptance_for_report(report.get("id")) if report else None
+        if acceptance is not None:
+            acceptance["受理状态"] = "已下达"
+            acceptance["下达号"] = issued_number
+            acceptance["下达时间"] = issued_at
+        if report is not None:
+            _touch_report_link(report, order, receipt or {})
+            report["转办状态"] = "已下达"
+        return {
+            "ok": True,
+            "order": order,
+            "rectify_order": order,
+            "report": report,
+            "transfer_receipt": receipt,
+            "实际下达号": issued_number,
+            "message": f"督办单{order_no}已下达，实际下达号{issued_number}",
+        }
 
 
 # ============================================================
